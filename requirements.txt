@@ -1,0 +1,36 @@
+# AI Crop Doctor — Core Backend, RAG & LangGraph Runtime Dependencies
+# For GPU/PyTorch deep-learning training extras, also install:
+#   pip install -r requirements-ml.txt
+
+# Web API & Validation
+fastapi>=0.115.0,<1.0.0
+uvicorn[standard]>=0.32.0,<1.0.0
+pydantic>=2.9.0,<3.0.0
+pydantic-settings>=2.6.0,<3.0.0
+python-multipart>=0.0.12,<1.0.0
+python-dotenv>=1.0.1,<2.0.0
+httpx>=0.27.0,<1.0.0
+PyJWT>=2.9.0,<3.0.0
+
+# Database & Migrations (PostgreSQL + SQLite)
+SQLAlchemy>=2.0.36,<3.0.0
+alembic>=1.14.0,<2.0.0
+psycopg2-binary>=2.9.10,<3.0.0
+
+# Computer Vision, ETL & Classical ML Baseline
+numpy>=1.26.0,<3.0.0
+pandas>=2.2.0,<4.0.0
+pillow>=10.4.0,<14.0.0
+opencv-python-headless>=4.10.0,<5.0.0
+scikit-learn>=1.5.0,<2.0.0
+joblib>=1.4.0,<2.0.0
+matplotlib>=3.9.0,<4.0.0
+
+# RAG Vector Store & Multi-Agent Orchestration
+faiss-cpu>=1.9.0,<2.0.0
+langchain-core>=0.3.0,<2.0.0
+langgraph>=0.2.50,<2.0.0
+
+# Testing
+pytest>=8.3.0,<10.0.0
+pytest-asyncio>=0.24.0,<2.0.0
