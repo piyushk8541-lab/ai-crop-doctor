@@ -10,7 +10,16 @@ from functools import lru_cache
 from pathlib import Path
 from typing import List
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _default_upload_dir() -> str:
+    return "/tmp/crop_doctor_uploads" if os.getenv("VERCEL") else "data/uploads"
+
+
+def _default_database_url() -> str:
+    return "sqlite:////tmp/crop_doctor.db" if os.getenv("VERCEL") else "sqlite:///./data/crop_doctor.db"
 
 
 class Settings(BaseSettings):
@@ -39,11 +48,11 @@ class Settings(BaseSettings):
 
     # Uploads
     max_upload_size_mb: int = 10
-    upload_dir: str = "data/uploads"
+    upload_dir: str = Field(default_factory=_default_upload_dir)
     sample_dir: str = "data/samples"
 
-    # Database (PostgreSQL in prod/Docker; SQLite fallback for zero-setup MVP)
-    database_url: str = "sqlite:///./data/crop_doctor.db"
+    # Database (PostgreSQL in prod/Docker; SQLite fallback — uses /tmp on read-only Vercel FS)
+    database_url: str = Field(default_factory=_default_database_url)
 
     # ML Model
     model_backbone: str = "resnet50"

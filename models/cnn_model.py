@@ -26,15 +26,29 @@ import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import cv2
 import numpy as np
-from PIL import Image
-from sklearn.metrics import (
-    accuracy_score,
-    classification_report,
-    confusion_matrix,
-    precision_recall_fscore_support,
-)
+from PIL import Image, ImageFilter
+
+try:
+    import cv2
+
+    HAS_CV2 = True
+except ImportError:
+    cv2 = None  # type: ignore[assignment]
+    HAS_CV2 = False
+
+try:
+    from sklearn.metrics import (
+        accuracy_score,
+        classification_report,
+        confusion_matrix,
+        precision_recall_fscore_support,
+    )
+except ImportError:
+    accuracy_score = None  # type: ignore[assignment]
+    classification_report = None  # type: ignore[assignment]
+    confusion_matrix = None  # type: ignore[assignment]
+    precision_recall_fscore_support = None  # type: ignore[assignment]
 
 from models.disease_catalog import (
     DEMO_MODE_NOTICE_EN,
@@ -78,15 +92,224 @@ def _softmax(scores: Dict[str, float], temperature: float = 1.0) -> Dict[str, fl
     return {k: float(p) for k, p in zip(keys, probs)}
 
 
+def _fill_mask_holes_numpy(mask_u8: np.ndarray) -> np.ndarray:
+    """Fill internal holes in a 2D binary mask using border flood-fill (pure Python/NumPy)."""
+    from collections import deque
+
+    h_dim, w_dim = mask_u8.shape
+    background = np.zeros((h_dim, w_dim), dtype=bool)
+    queue: deque[Tuple[int, int]] = deque()
+    for x in range(w_dim):
+        if mask_u8[0, x] == 0:
+            background[0, x] = True
+            queue.append((0, x))
+        if mask_u8[h_dim - 1, x] == 0 and not background[h_dim - 1, x]:
+            background[h_dim - 1, x] = True
+            queue.append((h_dim - 1, x))
+    for y in range(1, h_dim - 1):
+        if mask_u8[y, 0] == 0:
+            background[y, 0] = True
+            queue.append((y, 0))
+        if mask_u8[y, w_dim - 1] == 0 and not background[y, w_dim - 1]:
+            background[y, w_dim - 1] = True
+            queue.append((y, w_dim - 1))
+
+    while queue:
+        cy, cx = queue.popleft()
+        if cy > 0 and not background[cy - 1, cx] and mask_u8[cy - 1, cx] == 0:
+            background[cy - 1, cx] = True
+            queue.append((cy - 1, cx))
+        if cy + 1 < h_dim and not background[cy + 1, cx] and mask_u8[cy + 1, cx] == 0:
+            background[cy + 1, cx] = True
+            queue.append((cy + 1, cx))
+        if cx > 0 and not background[cy, cx - 1] and mask_u8[cy, cx - 1] == 0:
+            background[cy, cx - 1] = True
+            queue.append((cy, cx - 1))
+        if cx + 1 < w_dim and not background[cy, cx + 1] and mask_u8[cy, cx + 1] == 0:
+            background[cy, cx + 1] = True
+            queue.append((cy, cx + 1))
+
+    return (~background).astype(np.uint8)
+
+
+def _count_components_numpy(binary_mask: np.ndarray) -> Tuple[int, int]:
+    """Count distinct lesion spots (12..4500 px) and large blotches (>650 px) via BFS."""
+    from collections import deque
+
+    ys, xs = np.nonzero(binary_mask)
+    if len(ys) == 0:
+        return 0, 0
+    h_dim, w_dim = binary_mask.shape
+    visited = np.zeros((h_dim, w_dim), dtype=bool)
+    spots = 0
+    blotches = 0
+    for sy, sx in zip(ys.tolist(), xs.tolist()):
+        if visited[sy, sx]:
+            continue
+        visited[sy, sx] = True
+        queue: deque[Tuple[int, int]] = deque([(sy, sx)])
+        area = 0
+        while queue:
+            cy, cx = queue.popleft()
+            area += 1
+            for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+                if 0 <= ny < h_dim and 0 <= nx < w_dim and not visited[ny, nx] and binary_mask[ny, nx]:
+                    visited[ny, nx] = True
+                    queue.append((ny, nx))
+        if 12 <= area <= 4500:
+            spots += 1
+        if area > 650:
+            blotches += 1
+    return spots, blotches
+
+
+def _analyze_leaf_visuals_pillow(image_rgb: np.ndarray) -> Dict[str, Any]:
+    """Pure Pillow + NumPy fallback used on lightweight serverless runtimes without OpenCV."""
+    orig_h, orig_w = image_rgb.shape[:2]
+    pil_work = Image.fromarray(image_rgb.astype(np.uint8), mode="RGB").resize(
+        (256, 256), Image.Resampling.BILINEAR
+    )
+    hsv_pil = np.asarray(pil_work.convert("HSV"), dtype=np.uint8)
+    # Match OpenCV HSV ranges: H in [0, 179], S in [0, 255], V in [0, 255]
+    h = ((hsv_pil[:, :, 0].astype(np.uint16) * 179) // 255).astype(np.uint8)
+    s = hsv_pil[:, :, 1]
+    v = hsv_pil[:, :, 2]
+
+    work_f = np.asarray(pil_work, dtype=np.float64)
+    gray = 0.299 * work_f[:, :, 0] + 0.587 * work_f[:, :, 1] + 0.114 * work_f[:, :, 2]
+
+    # 4-neighbor discrete Laplacian matching cv2.Laplacian(..., ksize=1)
+    lap = (
+        gray[:-2, 1:-1]
+        + gray[2:, 1:-1]
+        + gray[1:-1, :-2]
+        + gray[1:-1, 2:]
+        - 4.0 * gray[1:-1, 1:-1]
+    )
+    sharpness_laplacian = float(lap.var())
+    brightness_mean = float(gray.mean())
+    contrast_std = float(gray.std())
+    is_blurry = sharpness_laplacian < 35.0
+    is_too_dark = brightness_mean < 28.0
+    is_too_bright = brightness_mean > 240.0
+
+    veg_mask = ((h >= 24) & (h <= 96) & (s >= 28) & (v >= 28)).astype(np.uint8)
+    raw_veg_ratio = float(veg_mask.mean())
+
+    # Morphological opening (5x5) + closing (11x11) via Pillow rank filters
+    veg_img = Image.fromarray(veg_mask * 255, mode="L")
+    opened = veg_img.filter(ImageFilter.MinFilter(5)).filter(ImageFilter.MaxFilter(5))
+    closed = opened.filter(ImageFilter.MaxFilter(11)).filter(ImageFilter.MinFilter(11))
+    closed_arr = (np.asarray(closed) > 127).astype(np.uint8)
+
+    # Fill internal necrotic/gray holes at 128x128 for fast serverless execution
+    small_closed = (
+        np.asarray(
+            Image.fromarray(closed_arr * 255, mode="L").resize((128, 128), Image.Resampling.NEAREST)
+        )
+        > 127
+    ).astype(np.uint8)
+    filled_small = _fill_mask_holes_numpy(small_closed)
+    leaf_img = Image.fromarray(filled_small * 255, mode="L").resize((256, 256), Image.Resampling.NEAREST)
+    leaf_mask = (np.asarray(leaf_img) > 127).astype(np.uint8)
+
+    eroded_img = leaf_img.filter(ImageFilter.MinFilter(7))
+    interior_mask = (np.asarray(eroded_img) > 127).astype(np.uint8)
+    if interior_mask.sum() < 500:
+        interior_mask = leaf_mask
+
+    leaf_px = int(interior_mask.sum())
+    total_px = float(256 * 256)
+    leaf_coverage = float(leaf_mask.sum() / total_px)
+
+    if leaf_px > 200:
+        lm = interior_mask.astype(bool)
+        lh, ls, lv = h[lm], s[lm], v[lm]
+        healthy_green = float(((lh >= 33) & (lh <= 92) & (ls >= 35) & (lv >= 38)).mean())
+        chlorosis_yellow = float(((lh >= 19) & (lh < 33) & (ls >= 50) & (lv >= 85)).mean())
+        rust_orange_yellow = float(((lh >= 12) & (lh < 29) & (ls >= 95) & (lv >= 105)).mean())
+        necrosis_brown_dark = float(
+            ((((lh <= 22) | (lh >= 152)) & (ls >= 24) & (lv <= 135)) | ((lv <= 52) & (ls <= 95))).mean()
+        )
+        gray_white_lesion = float(((ls <= 46) & (lv >= 125) & (lv <= 235)).mean())
+
+        # 3x3 Sobel gradient anisotropy
+        g_pad = np.pad(gray, 1, mode="edge")
+        gx_arr = np.abs(
+            (g_pad[:-2, 2:] + 2.0 * g_pad[1:-1, 2:] + g_pad[2:, 2:])
+            - (g_pad[:-2, :-2] + 2.0 * g_pad[1:-1, :-2] + g_pad[2:, :-2])
+        )
+        gy_arr = np.abs(
+            (g_pad[2:, :-2] + 2.0 * g_pad[2:, 1:-1] + g_pad[2:, 2:])
+            - (g_pad[:-2, :-2] + 2.0 * g_pad[:-2, 1:-1] + g_pad[:-2, 2:])
+        )
+        gx = float(gx_arr[lm].mean())
+        gy = float(gy_arr[lm].mean())
+        stripe_anisotropy = float(abs(gx - gy) / max(gx + gy, 1e-5))
+
+        lesion_binary = (
+            ((h <= 28) & (s >= 30) & (v <= 170)) | ((v <= 60) & (s <= 95)) | ((s <= 46) & (v >= 130))
+        ) & lm
+        distinct_lesion_spots, large_blotches = _count_components_numpy(lesion_binary)
+    else:
+        healthy_green = 0.0
+        chlorosis_yellow = 0.0
+        rust_orange_yellow = 0.0
+        necrosis_brown_dark = 0.0
+        gray_white_lesion = 0.0
+        stripe_anisotropy = 0.0
+        distinct_lesion_spots = 0
+        large_blotches = 0
+
+    is_likely_plant = raw_veg_ratio >= 0.09 and leaf_coverage >= 0.06
+    damaged_ratio = min(1.0, chlorosis_yellow + necrosis_brown_dark + gray_white_lesion * 0.85)
+
+    quality_issues: List[str] = []
+    if is_blurry:
+        quality_issues.append("blurry_image")
+    if is_too_dark:
+        quality_issues.append("low_brightness")
+    if is_too_bright:
+        quality_issues.append("overexposed")
+    if not is_likely_plant:
+        quality_issues.append("insufficient_foliage_detected")
+
+    return {
+        "width": orig_w,
+        "height": orig_h,
+        "sharpness_score": round(min(100.0, sharpness_laplacian / 25.0), 1),
+        "laplacian_variance": round(sharpness_laplacian, 1),
+        "brightness": round(brightness_mean, 1),
+        "contrast": round(contrast_std, 1),
+        "vegetation_coverage_pct": round(raw_veg_ratio * 100.0, 1),
+        "leaf_mask_coverage_pct": round(leaf_coverage * 100.0, 1),
+        "healthy_green_pct": round(healthy_green * 100.0, 1),
+        "chlorosis_yellow_pct": round(chlorosis_yellow * 100.0, 1),
+        "rust_pustule_pct": round(rust_orange_yellow * 100.0, 1),
+        "necrosis_lesion_pct": round(necrosis_brown_dark * 100.0, 1),
+        "gray_white_patch_pct": round(gray_white_lesion * 100.0, 1),
+        "estimated_damaged_pct": round(damaged_ratio * 100.0, 1),
+        "stripe_anisotropy": round(stripe_anisotropy, 3),
+        "distinct_lesion_spots": int(distinct_lesion_spots),
+        "large_blotches": int(large_blotches),
+        "is_likely_plant": bool(is_likely_plant),
+        "is_blurry": bool(is_blurry),
+        "quality_issues": quality_issues,
+    }
+
+
 def analyze_leaf_visuals(image_rgb: np.ndarray) -> Dict[str, Any]:
     """
-    Perform real OpenCV leaf segmentation and pathology color/texture analysis.
+    Perform leaf segmentation and pathology color/texture analysis.
 
-    Uses morphological closing + largest-contour hole filling around vegetation pixels
-    to separate internal leaf lesions from brown soil background accurately.
+    Uses OpenCV morphological closing + largest-contour hole filling when `cv2`
+    is installed, or falls back transparently to a pure Pillow + NumPy implementation
+    on lightweight serverless deployments.
     """
     if image_rgb.ndim != 3 or image_rgb.shape[2] != 3:
         raise ValueError(f"Expected HxWx3 RGB image, got shape {image_rgb.shape}")
+    if not HAS_CV2:
+        return _analyze_leaf_visuals_pillow(image_rgb)
 
     orig_h, orig_w = image_rgb.shape[:2]
     work = cv2.resize(image_rgb, (256, 256), interpolation=cv2.INTER_AREA)
