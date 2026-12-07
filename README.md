@@ -241,9 +241,10 @@ docker compose up --build -d
 - Backend API & Swagger: `http://localhost:8000/docs`
 - PostgreSQL auto-initializes from `database/schema.sql`.
 
-### Option B: Vercel (Frontend) + Render / Railway (Backend + PostgreSQL)
-1. **Backend:** Deploy the repository root using `Dockerfile` on Render or Railway. Attach a managed PostgreSQL database and set `DATABASE_URL`, `SECRET_KEY`, `ALLOWED_ORIGINS`, `SEED_DEMO_DATA`, and optional `OPENAI_API_KEY` / `OPENWEATHER_API_KEY`. Run `alembic upgrade head` on release.
-2. **Frontend:** Import the `frontend/` directory into Vercel. Set `BACKEND_INTERNAL_URL` to your deployed FastAPI origin (`https://your-api.onrender.com`). Next.js rewrites keep all browser calls cleanly routed through `/api/v1/*`.
+### Option B: Vercel (Frontend + Optional Serverless Backend) or Render / Railway
+1. **Backend (Recommended — Render / Railway Docker):** Deploy the repository root using `Dockerfile` on Render or Railway. Attach a managed PostgreSQL database and set `DATABASE_URL`, `SECRET_KEY`, `ALLOWED_ORIGINS`, `SEED_DEMO_DATA`, and optional `OPENAI_API_KEY` / `OPENWEATHER_API_KEY`. Run `alembic upgrade head` on release.
+2. **Backend (Vercel Python Serverless):** Root `main.py` + `pyproject.toml` (`[tool.vercel] entrypoint = "main:app"`) + `vercel.json` allow deploying the FastAPI API directly from the repo root (runtime deps stay under Vercel's 500 MB cap; SQLite/uploads auto-fallback to `/tmp` when `VERCEL=1`, though a managed **PostgreSQL** `DATABASE_URL` is strongly recommended for persistence).
+3. **Frontend (Vercel Next.js):** Import this repo into Vercel and set **Root Directory** to **`frontend`**. Set `BACKEND_INTERNAL_URL` to your deployed FastAPI origin (`https://your-api.onrender.com` or your Vercel backend URL). Next.js rewrites keep all browser calls cleanly routed through `/api/v1/*`.
 
 ### Optional External Integrations
 - **LLM API:** Set `OPENAI_API_KEY` (and optional `OPENAI_BASE_URL` for OpenAI-compatible providers like Groq/Together/vLLM) to upgrade RAG synthesis from local extractive mode to generative LLM responses.

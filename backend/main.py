@@ -282,6 +282,26 @@ def _to_kb_item(row: KnowledgeDocument) -> KnowledgeDocItem:
     )
 
 
+def _ensure_runtime_ready() -> None:
+    """Initialize DB, services, seed data, and FAISS RAG index once (idempotent for serverless)."""
+    if (
+        services.predictor is not None
+        and services.advisory_agent is not None
+        and services.weather_service is not None
+        and services.monitoring_system is not None
+    ):
+        return
+    settings = get_settings()
+    settings.upload_path.mkdir(parents=True, exist_ok=True)
+    db_module.init_db()
+    services.initialize()
+
+    with db_module.SessionLocal() as session:
+        seed_database(session, Path(settings.knowledge_base_path), settings.sample_path)
+        chunk_count = services.sync_rag_from_db(session)
+        logger.info("AI Crop Doctor ready — model_mode=%s, rag_chunks=%d", services.predictor.model_mode, chunk_count)  # type: ignore[union-attr]
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     settings = get_settings()
@@ -315,7 +335,7 @@ def create_app() -> FastAPI:
     application.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins_list,
-        allow_origin_regex=r"https://.*\.e2b\.app",
+        allow_origin_regex=r"https://.*\.(e2b|vercel)\.app",
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type", "Accept", "X-Requested-With"],
@@ -323,6 +343,7 @@ def create_app() -> FastAPI:
 
     @application.middleware("http")
     async def security_and_rate_limit_middleware(request: Request, call_next):  # type: ignore[no-untyped-def]
+        _ensure_runtime_ready()
         cfg = get_settings()
         path = request.url.path
 

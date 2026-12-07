@@ -28,9 +28,92 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import math
+from collections import Counter
+
 import httpx
 import numpy as np
-from sklearn.feature_extraction.text import TfidfVectorizer
+
+try:
+    from sklearn.feature_extraction.text import TfidfVectorizer
+
+    HAS_SKLEARN = True
+except ImportError:
+    TfidfVectorizer = None  # type: ignore[assignment]
+    HAS_SKLEARN = False
+
+
+class _LiteTfidfVectorizer:
+    """Lightweight pure-NumPy TF-IDF vectorizer fallback when scikit-learn is omitted."""
+
+    _WORD_RE = re.compile(r"\b\w+\b", flags=re.UNICODE)
+
+    def __init__(
+        self,
+        analyzer: str = "word",
+        ngram_range: Tuple[int, int] = (1, 1),
+        max_features: int = 4000,
+    ) -> None:
+        self.analyzer = analyzer
+        self.ngram_range = ngram_range
+        self.max_features = max_features
+        self.vocab_: Dict[str, int] = {}
+        self.idf_: np.ndarray = np.array([], dtype=np.float32)
+
+    def _tokenize(self, text: str) -> List[str]:
+        low = text.lower()
+        lo, hi = self.ngram_range
+        if self.analyzer == "char_wb":
+            tokens: List[str] = []
+            for word in self._WORD_RE.findall(low):
+                padded = f" {word} "
+                wlen = len(padded)
+                for n in range(lo, hi + 1):
+                    if wlen >= n:
+                        tokens.extend(padded[i : i + n] for i in range(wlen - n + 1))
+            return tokens
+        words = self._WORD_RE.findall(low)
+        out: List[str] = []
+        wlen = len(words)
+        for n in range(lo, hi + 1):
+            if n == 1:
+                out.extend(words)
+            elif wlen >= n:
+                out.extend(" ".join(words[i : i + n]) for i in range(wlen - n + 1))
+        return out
+
+    def fit_transform(self, texts: List[str]) -> np.ndarray:
+        doc_counts: List[Counter[str]] = [Counter(self._tokenize(t)) for t in texts]
+        total_tf: Counter[str] = Counter()
+        df: Counter[str] = Counter()
+        for cnt in doc_counts:
+            total_tf.update(cnt)
+            for term in cnt:
+                df[term] += 1
+        top_terms = [term for term, _ in total_tf.most_common(self.max_features)]
+        self.vocab_ = {term: idx for idx, term in enumerate(top_terms)}
+        n_docs = len(texts)
+        self.idf_ = np.array(
+            [math.log((1.0 + n_docs) / (1.0 + df[t])) + 1.0 for t in top_terms],
+            dtype=np.float32,
+        )
+        return self._build_matrix(doc_counts)
+
+    def transform(self, texts: List[str]) -> np.ndarray:
+        doc_counts = [Counter(self._tokenize(t)) for t in texts]
+        return self._build_matrix(doc_counts)
+
+    def _build_matrix(self, doc_counts: List[Counter[str]]) -> np.ndarray:
+        mat = np.zeros((len(doc_counts), max(1, len(self.vocab_))), dtype=np.float32)
+        if not self.vocab_:
+            return mat
+        for row_idx, cnt in enumerate(doc_counts):
+            for term, freq in cnt.items():
+                col = self.vocab_.get(term)
+                if col is not None:
+                    mat[row_idx, col] = (1.0 + math.log(freq)) * self.idf_[col]
+        norms = np.linalg.norm(mat, axis=1, keepdims=True)
+        return np.divide(mat, np.maximum(norms, 1e-12)).astype(np.float32)
 
 try:
     import faiss
@@ -265,8 +348,8 @@ class FarmerAdvisoryAgent:
         self.chunks: List[KBChunk] = []
         self.embedding_backend = "tfidf_faiss" if HAS_FAISS else "tfidf_numpy"
         self.hf_model: Any = None
-        self.word_vectorizer: Optional[TfidfVectorizer] = None
-        self.char_vectorizer: Optional[TfidfVectorizer] = None
+        self.word_vectorizer: Any = None
+        self.char_vectorizer: Any = None
         self.faiss_index: Any = None
         self.matrix: Optional[np.ndarray] = None
 
@@ -391,22 +474,28 @@ class FarmerAdvisoryAgent:
         if self.hf_model is not None:
             return np.asarray(self.hf_model.encode(texts, show_progress_bar=False), dtype=np.float32)
 
-        self.word_vectorizer = TfidfVectorizer(
-            lowercase=True,
-            ngram_range=(1, 2),
-            token_pattern=r"(?u)\b\w+\b",
-            sublinear_tf=True,
-            max_features=4000,
-        )
-        self.char_vectorizer = TfidfVectorizer(
-            lowercase=True,
-            analyzer="char_wb",
-            ngram_range=(3, 5),
-            sublinear_tf=True,
-            max_features=4000,
-        )
-        w_mat = self.word_vectorizer.fit_transform(texts).toarray().astype(np.float32)
-        c_mat = self.char_vectorizer.fit_transform(texts).toarray().astype(np.float32)
+        if HAS_SKLEARN and TfidfVectorizer is not None:
+            self.word_vectorizer = TfidfVectorizer(
+                lowercase=True,
+                ngram_range=(1, 2),
+                token_pattern=r"(?u)\b\w+\b",
+                sublinear_tf=True,
+                max_features=4000,
+            )
+            self.char_vectorizer = TfidfVectorizer(
+                lowercase=True,
+                analyzer="char_wb",
+                ngram_range=(3, 5),
+                sublinear_tf=True,
+                max_features=4000,
+            )
+            w_mat = self.word_vectorizer.fit_transform(texts).toarray().astype(np.float32)
+            c_mat = self.char_vectorizer.fit_transform(texts).toarray().astype(np.float32)
+        else:
+            self.word_vectorizer = _LiteTfidfVectorizer(analyzer="word", ngram_range=(1, 2), max_features=4000)
+            self.char_vectorizer = _LiteTfidfVectorizer(analyzer="char_wb", ngram_range=(3, 5), max_features=4000)
+            w_mat = self.word_vectorizer.fit_transform(texts)
+            c_mat = self.char_vectorizer.fit_transform(texts)
         return np.hstack([w_mat * 1.35, c_mat * 0.65]).astype(np.float32)
 
     def _embed_query(self, query_text: str) -> np.ndarray:
@@ -414,8 +503,10 @@ class FarmerAdvisoryAgent:
             vec = np.asarray(self.hf_model.encode([query_text], show_progress_bar=False), dtype=np.float32)
         else:
             assert self.word_vectorizer is not None and self.char_vectorizer is not None
-            w_vec = self.word_vectorizer.transform([query_text]).toarray().astype(np.float32)
-            c_vec = self.char_vectorizer.transform([query_text]).toarray().astype(np.float32)
+            w_raw = self.word_vectorizer.transform([query_text])
+            c_raw = self.char_vectorizer.transform([query_text])
+            w_vec = w_raw.toarray().astype(np.float32) if hasattr(w_raw, "toarray") else np.asarray(w_raw, dtype=np.float32)
+            c_vec = c_raw.toarray().astype(np.float32) if hasattr(c_raw, "toarray") else np.asarray(c_raw, dtype=np.float32)
             vec = np.hstack([w_vec * 1.35, c_vec * 0.65]).astype(np.float32)
 
         norm = np.linalg.norm(vec, axis=1, keepdims=True)
