@@ -1,0 +1,16 @@
+# Optional Deep Learning, Augmentation, Multilingual Embeddings & Experiment Tracking
+# Install on a GPU or CPU training machine alongside requirements.txt:
+#   pip install -r requirements.txt -r requirements-ml.txt
+#
+# For CPU-only PyTorch wheels (smaller download):
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+
+torch>=2.4.0
+torchvision>=0.19.0
+albumentations>=1.4.18
+xgboost>=2.1.0
+optuna>=4.0.0
+wandb>=0.18.0
+sentence-transformers>=3.2.0
+langchain>=0.3.0
+langchain-community>=0.3.0
